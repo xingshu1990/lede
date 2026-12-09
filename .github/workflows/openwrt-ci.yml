@@ -1,107 +1,228 @@
-# 
-# <https://github.com/KFERMercer/OpenWrt-CI>
-#
-# Copyright (C) 2019 P3TERX
-#
-# Copyright (C) 2020 KFERMercer
-#
-name: OpenWrt-CI
+
+name: LEDE Build
 
 on:
-  schedule:
-    - cron: 0 20 * * *
+  push:
 
 permissions:
   contents: read
 
+concurrency:
+  group: lede-build-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
-
-  build_openwrt:
-
-    name: Build OpenWrt Firmware
-
+  build:
+    name: Build LEDE Firmware
     runs-on: ubuntu-22.04
+    timeout-minutes: 360
 
     steps:
-      - name: Space cleanup and Initialization environment
-        env:
-          DEBIAN_FRONTEND: noninteractive
-        run: |
-          docker image prune -f
-          sudo -E rm -rf /usr/share/dotnet /etc/mysql /etc/php /etc/apt/sources.list.d /usr/local/lib/android
-          sudo -E apt-mark hold grub-efi-amd64-signed
-          sudo -E apt update
-          sudo -E apt -y purge azure-cli* docker* ghc* zulu* llvm* firefox google* dotnet* powershell* openjdk* mysql* php* mongodb* dotnet* snap*
-          sudo -E apt -y full-upgrade
-          sudo -E apt -y install ack antlr3 asciidoc autoconf automake autopoint binutils bison build-essential bzip2 ccache clang cmake cpio curl device-tree-compiler flex gawk gcc-multilib g++-multilib gettext genisoimage git gperf haveged help2man intltool libc6-dev-i386 libelf-dev libfuse-dev libglib2.0-dev libgmp3-dev libltdl-dev libmpc-dev libmpfr-dev libncurses5-dev libncursesw5-dev libpython3-dev libreadline-dev libssl-dev libtool llvm lrzsz msmtp ninja-build p7zip p7zip-full patch pkgconf python3 python3-pyelftools python3-setuptools qemu-utils rsync scons squashfs-tools subversion swig texinfo uglifyjs upx-ucl unzip vim wget xmlto xxd zlib1g-dev
-          sudo -E systemctl daemon-reload
-          sudo -E apt -y autoremove --purge
-          sudo -E apt clean
-          sudo -E timedatectl set-timezone "Asia/Shanghai"
-
-      - name: Checkout OpenWrt
+      # 1. 获取源码
+      - name: Checkout LEDE
         uses: actions/checkout@v4
 
-      - name: Free Disk Space (Ubuntu)
-        uses: jlumbroso/free-disk-space@main
+      # 2. 准备 Dockerfile
+      - name: Prepare Docker Environment
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/lede-docker"
+
+          cat > "$RUNNER_TEMP/lede-docker/Dockerfile" <<'EOF'
+          FROM ubuntu:22.04
+
+          ENV DEBIAN_FRONTEND=noninteractive
+          ENV TZ=Asia/Shanghai
+
+          RUN apt-get update && \
+              apt-get install -y --no-install-recommends \
+              ack antlr3 asciidoc autoconf automake autopoint \
+              binutils bison build-essential bzip2 ccache clang \
+              cmake cpio curl device-tree-compiler flex gawk \
+              gcc-multilib g++-multilib gettext genisoimage git \
+              gperf haveged help2man intltool libc6-dev-i386 \
+              libelf-dev libfuse-dev libglib2.0-dev libgmp-dev \
+              libltdl-dev libmpc-dev libmpfr-dev libncurses5-dev \
+              libncursesw5-dev libpython3-dev libreadline-dev \
+              libssl-dev libtool llvm lrzsz msmtp ninja-build \
+              p7zip p7zip-full patch pkgconf python3 \
+              python3-pyelftools python3-setuptools qemu-utils \
+              rsync scons squashfs-tools subversion swig texinfo \
+              uglifyjs upx unzip vim wget xmlto xxd zlib1g-dev \
+              && apt-get clean \
+              && rm -rf /var/lib/apt/lists/*
+          EOF
+
+      # 3. 初始化 Docker Buildx
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      # 4. 构建 Docker 编译环境并恢复镜像缓存
+      - name: Build LEDE Environment Image
+        uses: docker/build-push-action@v6
         with:
-          # this might remove tools that are actually needed,
-          # if set to "true" but frees about 6 GB
-          tool-cache: true
-          # all of these default to true, but feel free to set to
-          # "false" if necessary for your workflow
-          android: true
-          dotnet: true
-          haskell: true
-          large-packages: true
-          swap-storage: true
+          context: ${{ runner.temp }}/lede-docker
+          push: false
+          load: true
+          tags: lede-build-env:latest
+          cache-from: type=gha,scope=lede-build-env
+          cache-to: type=gha,mode=max,scope=lede-build-env
 
-      - name: Update feeds
+      # 5. 更新 feeds
+      - name: Update Feeds
+        shell: bash
         run: |
-          sed -i 's/#src-git helloworld/src-git helloworld/g' ./feeds.conf.default
-          ./scripts/feeds update -a
-          ./scripts/feeds install -a
+          docker run --rm \
+            --network host \
+            -e TZ=Asia/Shanghai \
+            -v "$GITHUB_WORKSPACE:/work" \
+            -w /work \
+            lede-build-env:latest \
+            bash -lc '
+              set -e
+              sed -i "s/#src-git helloworld/src-git helloworld/g" ./feeds.conf.default
+              ./scripts/feeds update -a
+              ./scripts/feeds install -a
+            '
 
-      - name: Generate configuration file
-        run: make defconfig
-
-      - name: Download packages
-        run: make download -j16
-
-      - name: Compile firmware
+      # 6. 生成配置并启用 ccache
+      - name: Generate Configuration
+        shell: bash
         run: |
-          make -j$(nproc) || make -j1 V=s
-          echo "======================="
-          echo "Space usage:"
-          echo "======================="
-          df -h
-          echo "======================="
-          du -h --max-depth=1 ./ --exclude=build_dir --exclude=bin
-          du -h --max-depth=1 ./build_dir
-          du -h --max-depth=1 ./bin
+          docker run --rm \
+            --network host \
+            -e TZ=Asia/Shanghai \
+            -v "$GITHUB_WORKSPACE:/work" \
+            -w /work \
+            lede-build-env:latest \
+            bash -lc '
+              set -e
+              ./scripts/config -e DEVEL -e CCACHE
+              make defconfig
+              grep -E "CONFIG_(DEVEL|CCACHE)=" .config || true
+            '
 
-      - name: Prepare artifact
+      # 7. 恢复 LEDE 下载缓存和编译缓存
+      - name: Restore LEDE Build Cache
+        id: lede-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            ./dl
+            ./.ccache
+          key: lede-${{ runner.os }}-${{ hashFiles('.config', 'feeds.conf.default') }}-${{ github.run_id }}
+          restore-keys: |
+            lede-${{ runner.os }}-${{ hashFiles('.config', 'feeds.conf.default') }}-
+            lede-${{ runner.os }}-
+
+      # 8. 设置 ccache 容量
+      - name: Configure ccache
+        run: |
+          mkdir -p .ccache
+          docker run --rm \
+            -v "$GITHUB_WORKSPACE:/work" \
+            -w /work \
+            lede-build-env:latest \
+            bash -lc '
+              ccache -M 3G
+              ccache -s
+            '
+
+      # 9. 下载软件包源码
+      - name: Download Packages
+        run: |
+          docker run --rm \
+            --network host \
+            -v "$GITHUB_WORKSPACE:/work" \
+            -w /work \
+            lede-build-env:latest \
+            bash -lc '
+              set -e
+              make download -j16
+            '
+
+      # 10. 编译固件
+      - name: Compile Firmware
+        shell: bash
+        run: |
+          docker run --rm \
+            --network host \
+            -e TZ=Asia/Shanghai \
+            -v "$GITHUB_WORKSPACE:/work" \
+            -w /work \
+            lede-build-env:latest \
+            bash -lc '
+              set -e
+
+              make -j"$(nproc)" || make -j1 V=s
+
+              echo "======================="
+              echo "ccache statistics"
+              echo "======================="
+              ccache -s
+
+              echo "======================="
+              echo "Disk usage"
+              echo "======================="
+              df -h
+            '
+
+      # 11. 保存下载缓存和 ccache
+      # 使用唯一 key，避免 GitHub 缓存不可覆盖的问题
+      - name: Save LEDE Build Cache
+        if: always() && steps.lede-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ./dl
+            ./.ccache
+          key: lede-${{ runner.os }}-${{ hashFiles('.config', 'feeds.conf.default') }}-${{ github.run_id }}
+
+      # 12. 整理编译产物
+      - name: Prepare Artifacts
+        if: success()
+        shell: bash
         run: |
           mkdir -p ./artifact/package
           mkdir -p ./artifact/buildinfo
-          rm -rf $(find ./bin/targets/ -type d -name "packages")
-          cp -rf $(find ./bin/packages/ -type f -name "*.ipk") ./artifact/package/
-          cp -rf $(find ./bin/targets/ -type f -name "*.buildinfo" -o -name "*.manifest") ./artifact/buildinfo/
 
-      - name: Upload buildinfo
+          find ./bin/targets/ \
+            -type d -name packages -prune -exec rm -rf {} +
+
+          find ./bin/packages/ \
+            -type f -name "*.ipk" \
+            -exec cp -t ./artifact/package/ {} +
+
+          find ./bin/targets/ \
+            -type f \( -name "*.buildinfo" -o -name "*.manifest" \) \
+            -exec cp -t ./artifact/buildinfo/ {} +
+
+      # 13. 上传编译信息
+      - name: Upload Buildinfo
+        if: success()
         uses: actions/upload-artifact@v4
         with:
-          name: OpenWrt_buildinfo
+          name: LEDE-buildinfo
           path: ./artifact/buildinfo/
+          if-no-files-found: warn
+          retention-days: 7
 
-      - name: Upload package
+      # 14. 上传 IPK 软件包
+      - name: Upload Packages
+        if: success()
         uses: actions/upload-artifact@v4
         with:
-          name: OpenWrt_package
+          name: LEDE-packages
           path: ./artifact/package/
+          if-no-files-found: warn
+          retention-days: 7
 
-      - name: Upload firmware
+      # 15. 上传固件
+      - name: Upload Firmware
+        if: success()
         uses: actions/upload-artifact@v4
         with:
-          name: OpenWrt_firmware
+          name: LEDE-firmware
           path: ./bin/targets/
+          if-no-files-found: error
+          retention-days: 7
