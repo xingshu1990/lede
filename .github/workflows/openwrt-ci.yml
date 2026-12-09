@@ -1,4 +1,4 @@
-
+```yaml
 name: OpenWrt-CI
 
 on:
@@ -71,7 +71,7 @@ jobs:
           echo "===== Disk after initialization ====="
           df -h
 
-      # 4. 恢复工具链缓存
+      # 4. 恢复 LEDE 工具链缓存
       - name: Cache Toolchain
         uses: stupidloud/cachewrtbuild@main
         with:
@@ -96,40 +96,19 @@ jobs:
           echo "===== Current configuration ====="
           grep -E '^(CONFIG_TARGET|CONFIG_CCACHE)' .config || true
 
-      # 7. 配置本地 ccache
-      # 只在原有 .config 已经启用 ccache 时使用
-      - name: Configure Local ccache
-        run: |
-          if grep -q '^CONFIG_CCACHE=y' .config; then
-            mkdir -p .ccache
-
-            echo "CCACHE_DIR=$GITHUB_WORKSPACE/.ccache" >> "$GITHUB_ENV"
-            echo "CCACHE_MAXSIZE=1G" >> "$GITHUB_ENV"
-
-            export CCACHE_DIR="$GITHUB_WORKSPACE/.ccache"
-            ccache -M 1G
-
-            echo "ccache is enabled in .config"
-            ccache -s
-          else
-            echo "ccache is not enabled in .config"
-            echo "No ccache configuration will be added."
-          fi
-
-      # 8. 恢复下载缓存
+      # 7. 恢复下载缓存
       - name: Restore Download Cache
         id: dl-cache
         uses: actions/cache/restore@v4
         with:
           path: dl
-          key: lede-dl-${{ runner.os }}-${{ github.ref_name }}-${{ hashFiles('feeds.conf.default') }}
+          key: lede-dl-${{ runner.os }}-${{ github.workflow }}-${{ github.ref_name }}-${{ hashFiles('feeds.conf.default') }}
           restore-keys: |
-            lede-dl-${{ runner.os }}-${{ github.ref_name }}-
-            lede-dl-${{ runner.os }}-
+            lede-dl-${{ runner.os }}-${{ github.workflow }}-${{ github.ref_name }}-
+            lede-dl-${{ runner.os }}-${{ github.workflow }}-
 
-      # 9. 下载软件包源码
+      # 8. 下载软件包源码
       - name: Download Packages
-        id: download
         run: |
           mkdir -p dl
           make download -j16
@@ -138,15 +117,15 @@ jobs:
           du -sh dl
           df -h
 
-      # 10. 保存下载缓存
+      # 9. 保存下载缓存
       - name: Save Download Cache
         if: success() && steps.dl-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
         with:
           path: dl
-          key: lede-dl-${{ runner.os }}-${{ github.ref_name }}-${{ hashFiles('feeds.conf.default') }}
+          key: lede-dl-${{ runner.os }}-${{ github.workflow }}-${{ github.ref_name }}-${{ hashFiles('feeds.conf.default') }}
 
-      # 11. 编译固件
+      # 10. 编译固件
       - name: Compile Firmware
         run: |
           echo "===== Disk before compilation ====="
@@ -156,13 +135,6 @@ jobs:
           ls -lah staging_dir/host* staging_dir/tool* 2>/dev/null || true
 
           make -j$(nproc) || make -j1 V=s
-
-          echo "======================="
-          echo "ccache statistics:"
-          echo "======================="
-          if command -v ccache >/dev/null 2>&1; then
-            ccache -s
-          fi
 
           echo "======================="
           echo "Space usage:"
@@ -176,20 +148,23 @@ jobs:
           du -h --max-depth=1 ./build_dir 2>/dev/null || true
           du -h --max-depth=1 ./bin 2>/dev/null || true
 
-      # 12. 清理编译临时目录
-      # 不删除 staging_dir，工具链缓存需要保留
+      # 11. 清理编译目录
+      # build_dir 编译完成后不再需要
+      # staging_dir 必须保留，工具链缓存需要使用
       - name: Cleanup Build Directory
         if: success()
         run: |
           echo "===== Before cleanup ====="
           df -h
 
+          du -sh build_dir 2>/dev/null || true
+
           rm -rf build_dir
 
           echo "===== After cleanup ====="
           df -h
 
-      # 13. 整理编译产物
+      # 12. 整理编译产物
       - name: Prepare Artifacts
         if: success()
         run: |
@@ -214,7 +189,7 @@ jobs:
           echo "===== Artifact size ====="
           du -sh ./artifact/* 2>/dev/null || true
 
-      # 14. 上传编译信息
+      # 13. 上传编译信息
       - name: Upload Buildinfo
         if: success()
         uses: actions/upload-artifact@v4
@@ -224,7 +199,7 @@ jobs:
           if-no-files-found: warn
           retention-days: 7
 
-      # 15. 上传软件包
+      # 14. 上传软件包
       - name: Upload Packages
         if: success()
         uses: actions/upload-artifact@v4
@@ -234,7 +209,7 @@ jobs:
           if-no-files-found: warn
           retention-days: 7
 
-      # 16. 上传固件
+      # 15. 上传固件
       - name: Upload Firmware
         if: success()
         uses: actions/upload-artifact@v4
@@ -243,3 +218,4 @@ jobs:
           path: ./bin/targets/
           if-no-files-found: error
           retention-days: 7
+```
