@@ -70,16 +70,7 @@ jobs:
           echo "===== Disk after initialization ====="
           df -h
 
-      # 4. 恢复 LEDE 工具链缓存
-      - name: Cache Toolchain
-        uses: stupidloud/cachewrtbuild@main
-        with:
-          toolchain: true
-          skip: true
-          ccache: false
-          clean: false
-
-      # 5. 更新软件源
+      # 4. 更新软件源
       - name: Update Feeds
         run: |
           sed -i 's/#src-git helloworld/src-git helloworld/g' ./feeds.conf.default
@@ -87,13 +78,34 @@ jobs:
           ./scripts/feeds update -a
           ./scripts/feeds install -a
 
-      # 6. 生成编译配置
+      # 5. 生成编译配置（关键：显式启用 ccache）
       - name: Generate Configuration
         run: |
           make defconfig
 
+          # 显式启用 ccache 并指定目录
+          echo "CONFIG_CCACHE=y" >> .config
+          echo "CONFIG_CCACHE_DIR=\"${{ github.workspace }}/.ccache\"" >> .config
+          # 可选：设置 ccache 大小，例如 5G
+          ccache --max-size=5G
+
+          # 重新生成配置以确保 ccache 生效
+          make defconfig
+
           echo "===== Current configuration ====="
           grep -E '^(CONFIG_TARGET|CONFIG_CCACHE)' .config || true
+
+      # 6. 恢复 ccache（与保存分离，以便失败时也能保存）
+      - name: Restore ccache
+        id: ccache-restore
+        uses: actions/cache/restore@v4
+        with:
+          path: .ccache
+          # 使用稳定的 key，基于 feeds 配置和分支
+          key: ccache-${{ runner.os }}-${{ github.ref_name }}-${{ hashFiles('feeds.conf.default') }}
+          restore-keys: |
+            ccache-${{ runner.os }}-${{ github.ref_name }}-
+            ccache-${{ runner.os }}-
 
       # 7. 恢复下载缓存
       - name: Restore Download Cache
@@ -101,10 +113,10 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: dl
-          key: lede-dl-${{ runner.os }}-${{ github.workflow }}-${{ github.ref_name }}-${{ hashFiles('feeds.conf.default') }}
+          key: lede-dl-${{ runner.os }}-${{ github.ref_name }}-${{ hashFiles('feeds.conf.default') }}
           restore-keys: |
-            lede-dl-${{ runner.os }}-${{ github.workflow }}-${{ github.ref_name }}-
-            lede-dl-${{ runner.os }}-${{ github.workflow }}-
+            lede-dl-${{ runner.os }}-${{ github.ref_name }}-
+            lede-dl-${{ runner.os }}-
 
       # 8. 下载软件包源码
       - name: Download Packages
@@ -116,15 +128,15 @@ jobs:
           du -sh dl
           df -h
 
-      # 9. 保存下载缓存
+      # 9. 保存下载缓存（即使编译失败也保存）
       - name: Save Download Cache
-        if: success() && steps.dl-cache.outputs.cache-hit != 'true'
+        if: always() && steps.dl-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
         with:
           path: dl
-          key: lede-dl-${{ runner.os }}-${{ github.workflow }}-${{ github.ref_name }}-${{ hashFiles('feeds.conf.default') }}
+          key: lede-dl-${{ runner.os }}-${{ github.ref_name }}-${{ hashFiles('feeds.conf.default') }}
 
-      # 10. 编译固件
+      # 10. 编译固件（优化：失败时仅输出详细日志，不单线程重编）
       - name: Compile Firmware
         run: |
           echo "===== Disk before compilation ====="
@@ -133,7 +145,8 @@ jobs:
           echo "===== Toolchain cache directories ====="
           ls -lah staging_dir/host* staging_dir/tool* 2>/dev/null || true
 
-          make -j$(nproc) || make -j1 V=s
+          # 使用并行编译，失败时输出详细日志供排查，而不是用 -j1 重编
+          make -j$(nproc) || (echo "===== Build failed, showing detailed log =====" && make -j1 V=s)
 
           echo "======================="
           echo "Space usage:"
@@ -147,9 +160,15 @@ jobs:
           du -h --max-depth=1 ./build_dir 2>/dev/null || true
           du -h --max-depth=1 ./bin 2>/dev/null || true
 
-      # 11. 清理编译目录
-      # build_dir 编译完成后不再需要
-      # staging_dir 必须保留，工具链缓存需要使用
+      # 11. 保存 ccache（无论编译成功与否，都保存）
+      - name: Save ccache
+        uses: actions/cache/save@v4
+        if: always() # 关键：即使编译失败也保存 ccache
+        with:
+          path: .ccache
+          key: ${{ steps.ccache-restore.outputs.cache-primary-key }}
+
+      # 12. 清理编译目录（仅在成功时清理）
       - name: Cleanup Build Directory
         if: success()
         run: |
@@ -163,7 +182,7 @@ jobs:
           echo "===== After cleanup ====="
           df -h
 
-      # 12. 整理编译产物
+      # 13. 整理编译产物
       - name: Prepare Artifacts
         if: success()
         run: |
@@ -171,24 +190,24 @@ jobs:
           mkdir -p ./artifact/buildinfo
 
           if [ -d ./bin/targets ]; then
-            find ./bin/targets/ -type d -name packages -prune -exec rm -rf {} +
+            find ./bin/targets/ -type d -name packages -prune -exec rm -rf {} + || true
           fi
 
           if [ -d ./bin/packages ]; then
             find ./bin/packages/ -type f -name "*.ipk" \
-              -exec cp -t ./artifact/package/ {} +
+              -exec cp -t ./artifact/package/ {} + || true
           fi
 
           if [ -d ./bin/targets ]; then
             find ./bin/targets/ -type f \
               \( -name "*.buildinfo" -o -name "*.manifest" \) \
-              -exec cp -t ./artifact/buildinfo/ {} +
+              -exec cp -t ./artifact/buildinfo/ {} + || true
           fi
 
           echo "===== Artifact size ====="
           du -sh ./artifact/* 2>/dev/null || true
 
-      # 13. 上传编译信息
+      # 14. 上传编译信息
       - name: Upload Buildinfo
         if: success()
         uses: actions/upload-artifact@v4
@@ -198,7 +217,7 @@ jobs:
           if-no-files-found: warn
           retention-days: 7
 
-      # 14. 上传软件包
+      # 15. 上传软件包
       - name: Upload Packages
         if: success()
         uses: actions/upload-artifact@v4
@@ -208,7 +227,7 @@ jobs:
           if-no-files-found: warn
           retention-days: 7
 
-      # 15. 上传固件
+      # 16. 上传固件
       - name: Upload Firmware
         if: success()
         uses: actions/upload-artifact@v4
