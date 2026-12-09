@@ -18,7 +18,24 @@ jobs:
     timeout-minutes: 360
 
     steps:
-      # 1. 初始化编译环境
+      # 1. 获取 LEDE 源码
+      - name: Checkout OpenWrt
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      # 2. 释放 GitHub Runner 磁盘空间
+      - name: Free Disk Space
+        uses: jlumbroso/free-disk-space@main
+        with:
+          tool-cache: true
+          android: true
+          dotnet: true
+          haskell: true
+          large-packages: true
+          swap-storage: true
+
+      # 3. 初始化编译环境
       - name: Initialization environment
         env:
           DEBIAN_FRONTEND: noninteractive
@@ -26,8 +43,11 @@ jobs:
           sudo -E rm -rf /usr/share/dotnet /etc/mysql /etc/php /etc/apt/sources.list.d /usr/local/lib/android
           sudo -E apt-mark hold grub-efi-amd64-signed
           sudo -E apt update
+
           sudo -E apt -y purge azure-cli* ghc* zulu* llvm* firefox google* dotnet* powershell* openjdk* mysql* php* mongodb* snap*
+
           sudo -E apt -y full-upgrade
+
           sudo -E apt -y install \
             ack antlr3 asciidoc autoconf automake autopoint binutils \
             bison build-essential bzip2 ccache clang cmake cpio curl \
@@ -41,99 +61,108 @@ jobs:
             python3-pyelftools python3-setuptools qemu-utils rsync \
             scons squashfs-tools subversion swig texinfo uglifyjs \
             upx-ucl unzip vim wget xmlto xxd zlib1g-dev
+
           sudo -E systemctl daemon-reload
           sudo -E apt -y autoremove --purge
           sudo -E apt clean
+
           sudo -E timedatectl set-timezone "Asia/Shanghai"
 
-      # 2. 获取 LEDE 源码
-      - name: Checkout OpenWrt
-        uses: actions/checkout@v4
+          echo "===== Disk after initialization ====="
+          df -h
 
-      # 3. 释放磁盘空间
-      - name: Free Disk Space
-        uses: jlumbroso/free-disk-space@main
+      # 4. 恢复工具链缓存
+      - name: Cache Toolchain
+        uses: stupidloud/cachewrtbuild@main
         with:
-          tool-cache: true
-          android: true
-          dotnet: true
-          haskell: true
-          large-packages: true
-          swap-storage: true
+          toolchain: true
+          skip: true
+          ccache: false
+          clean: false
 
-      # 4. 更新软件源
+      # 5. 更新软件源
       - name: Update Feeds
         run: |
           sed -i 's/#src-git helloworld/src-git helloworld/g' ./feeds.conf.default
+
           ./scripts/feeds update -a
           ./scripts/feeds install -a
 
-      # 5. 生成编译配置并启用 ccache
+      # 6. 生成编译配置
       - name: Generate Configuration
         run: |
           make defconfig
 
-          sed -i \
-            -e '/^CONFIG_DEVEL=/d' \
-            -e '/^CONFIG_CCACHE=/d' \
-            -e '/^# CONFIG_DEVEL is not set$/d' \
-            -e '/^# CONFIG_CCACHE is not set$/d' \
-            .config
+          echo "===== Current configuration ====="
+          grep -E '^(CONFIG_TARGET|CONFIG_CCACHE)' .config || true
 
-          printf '\nCONFIG_DEVEL=y\nCONFIG_CCACHE=y\n' >> .config
+      # 7. 配置本地 ccache
+      # 只在原有 .config 已经启用 ccache 时使用
+      - name: Configure Local ccache
+        run: |
+          if grep -q '^CONFIG_CCACHE=y' .config; then
+            mkdir -p .ccache
 
-          make defconfig
+            echo "CCACHE_DIR=$GITHUB_WORKSPACE/.ccache" >> "$GITHUB_ENV"
+            echo "CCACHE_MAXSIZE=1G" >> "$GITHUB_ENV"
 
-          echo "===== ccache configuration ====="
-          grep -E '^CONFIG_(DEVEL|CCACHE)=' .config
+            export CCACHE_DIR="$GITHUB_WORKSPACE/.ccache"
+            ccache -M 1G
 
-          mkdir -p dl .ccache
+            echo "ccache is enabled in .config"
+            ccache -s
+          else
+            echo "ccache is not enabled in .config"
+            echo "No ccache configuration will be added."
+          fi
 
-      # 6. 恢复下载缓存
+      # 8. 恢复下载缓存
       - name: Restore Download Cache
         id: dl-cache
         uses: actions/cache/restore@v4
         with:
           path: dl
-          key: lede-dl-${{ runner.os }}-${{ github.ref_name }}-${{ hashFiles('feeds.conf.default') }}-${{ github.run_id }}
+          key: lede-dl-${{ runner.os }}-${{ github.ref_name }}-${{ hashFiles('feeds.conf.default') }}
           restore-keys: |
-            lede-dl-${{ runner.os }}-${{ github.ref_name }}-${{ hashFiles('feeds.conf.default') }}-
             lede-dl-${{ runner.os }}-${{ github.ref_name }}-
             lede-dl-${{ runner.os }}-
 
-      # 7. 恢复 ccache 编译缓存
-      - name: Restore Compiler Cache
-        id: ccache-cache
-        uses: actions/cache/restore@v4
-        with:
-          path: .ccache
-          key: lede-ccache-${{ runner.os }}-${{ github.ref_name }}-${{ hashFiles('.config', 'feeds.conf.default') }}-${{ github.run_id }}
-          restore-keys: |
-            lede-ccache-${{ runner.os }}-${{ github.ref_name }}-${{ hashFiles('.config', 'feeds.conf.default') }}-
-            lede-ccache-${{ runner.os }}-${{ github.ref_name }}-
-            lede-ccache-${{ runner.os }}-
-
-      # 8. 配置 ccache
-      - name: Configure ccache
-        run: |
-          ccache -M 2G
-          ccache -z
-          ccache -s
-
       # 9. 下载软件包源码
       - name: Download Packages
+        id: download
         run: |
+          mkdir -p dl
           make download -j16
 
-      # 10. 编译固件
+          echo "===== Download directory ====="
+          du -sh dl
+          df -h
+
+      # 10. 保存下载缓存
+      - name: Save Download Cache
+        if: success() && steps.dl-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: dl
+          key: lede-dl-${{ runner.os }}-${{ github.ref_name }}-${{ hashFiles('feeds.conf.default') }}
+
+      # 11. 编译固件
       - name: Compile Firmware
         run: |
+          echo "===== Disk before compilation ====="
+          df -h
+
+          echo "===== Toolchain cache directories ====="
+          ls -lah staging_dir/host* staging_dir/tool* 2>/dev/null || true
+
           make -j$(nproc) || make -j1 V=s
 
           echo "======================="
           echo "ccache statistics:"
           echo "======================="
-          ccache -s
+          if command -v ccache >/dev/null 2>&1; then
+            ccache -s
+          fi
 
           echo "======================="
           echo "Space usage:"
@@ -141,25 +170,24 @@ jobs:
           df -h
 
           echo "======================="
-          du -h --max-depth=1 ./ --exclude=build_dir --exclude=bin
-          du -h --max-depth=1 ./build_dir
-          du -h --max-depth=1 ./bin
+          echo "Directory usage:"
+          echo "======================="
+          du -h --max-depth=1 ./ --exclude=build_dir --exclude=bin || true
+          du -h --max-depth=1 ./build_dir 2>/dev/null || true
+          du -h --max-depth=1 ./bin 2>/dev/null || true
 
-      # 11. 保存下载缓存
-      - name: Save Download Cache
-        if: always()
-        uses: actions/cache/save@v4
-        with:
-          path: dl
-          key: lede-dl-${{ runner.os }}-${{ github.ref_name }}-${{ hashFiles('feeds.conf.default') }}-${{ github.run_id }}
+      # 12. 清理编译临时目录
+      # 不删除 staging_dir，工具链缓存需要保留
+      - name: Cleanup Build Directory
+        if: success()
+        run: |
+          echo "===== Before cleanup ====="
+          df -h
 
-      # 12. 保存编译缓存
-      - name: Save Compiler Cache
-        if: always()
-        uses: actions/cache/save@v4
-        with:
-          path: .ccache
-          key: lede-ccache-${{ runner.os }}-${{ github.ref_name }}-${{ hashFiles('.config', 'feeds.conf.default') }}-${{ github.run_id }}
+          rm -rf build_dir
+
+          echo "===== After cleanup ====="
+          df -h
 
       # 13. 整理编译产物
       - name: Prepare Artifacts
@@ -168,14 +196,23 @@ jobs:
           mkdir -p ./artifact/package
           mkdir -p ./artifact/buildinfo
 
-          find ./bin/targets/ -type d -name packages -prune -exec rm -rf {} +
+          if [ -d ./bin/targets ]; then
+            find ./bin/targets/ -type d -name packages -prune -exec rm -rf {} +
+          fi
 
-          find ./bin/packages/ -type f -name "*.ipk" \
-            -exec cp -t ./artifact/package/ {} +
+          if [ -d ./bin/packages ]; then
+            find ./bin/packages/ -type f -name "*.ipk" \
+              -exec cp -t ./artifact/package/ {} +
+          fi
 
-          find ./bin/targets/ -type f \
-            \( -name "*.buildinfo" -o -name "*.manifest" \) \
-            -exec cp -t ./artifact/buildinfo/ {} +
+          if [ -d ./bin/targets ]; then
+            find ./bin/targets/ -type f \
+              \( -name "*.buildinfo" -o -name "*.manifest" \) \
+              -exec cp -t ./artifact/buildinfo/ {} +
+          fi
+
+          echo "===== Artifact size ====="
+          du -sh ./artifact/* 2>/dev/null || true
 
       # 14. 上传编译信息
       - name: Upload Buildinfo
