@@ -5,7 +5,7 @@ on:
 
 permissions:
   contents: read
-  actions: write
+  
 concurrency:
   group: lede-build-${{ github.ref }}
   cancel-in-progress: true
