@@ -3,7 +3,6 @@ name: OpenWrt-CI
 on:
   push:
 
-# ⚠️ 安全配置：仅保留读取权限
 permissions:
   contents: read
 
@@ -24,15 +23,8 @@ jobs:
         with:
           fetch-depth: 0
 
-      # 2. 引入工具链缓存（cachewrtbuild）
-      - name: Cache Toolchain
-        uses: klever1988/cachewrtbuild@main
-        with:
-          toolchain: true
-          skip: true
-
-      # 3. 释放磁盘空间
-      - name: Free Disk Space (fast)
+      # 2. 释放磁盘空间 (去除了不必要的冗余清理，保留核心)
+      - name: Free Disk Space
         run: |
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup
           sudo rm -rf /usr/local/lib/android /usr/local/share/android-sdk /usr/local/share/android-ndk 2>/dev/null || true
@@ -42,7 +34,7 @@ jobs:
           sudo rm -f /mnt/swapfile 2>/dev/null || true
           df -h
 
-      # 4. 初始化编译环境
+      # 3. 初始化编译环境
       - name: Initialization environment
         env:
           DEBIAN_FRONTEND: noninteractive
@@ -57,7 +49,7 @@ jobs:
             libc6-dev-i386 libelf-dev libfuse-dev libglib2.0-dev \
             libgmp3-dev libltdl-dev libmpc-dev libmpfr-dev \
             libncurses5-dev libncursesw5-dev libpython3-dev \
-            libreadline-dev libssl-dev libtool llvm lrzsz msmtp \
+            libreadline-dev libssl-dev libtool llvm lrzsz msmtp  nano-full\
             ninja-build p7zip p7zip-full patch pkgconf python3 \
             python3-pyelftools python3-setuptools qemu-utils rsync \
             scons squashfs-tools subversion swig texinfo uglifyjs \
@@ -65,14 +57,34 @@ jobs:
           sudo -E timedatectl set-timezone "Asia/Shanghai"
           df -h
 
-      # 5. 更新软件源
+      # 4. 更新软件源
       - name: Update Feeds
         run: |
           sed -i 's/#src-git helloworld/src-git helloworld/g' ./feeds.conf.default
           ./scripts/feeds update -a
           ./scripts/feeds install -a
 
-      # 6. 生成配置并启用 ccache
+      # 5. 恢复 ccache 缓存 (必须在 Generate Config 之前)
+      - name: Restore ccache
+        uses: actions/cache/restore@v4
+        with:
+          path: .ccache
+          key: ccache-${{ runner.os }}-${{ github.ref_name }}-${{ github.run_id }}
+          restore-keys: |
+            ccache-${{ runner.os }}-${{ github.ref_name }}-
+            ccache-${{ runner.os }}-
+
+      # 6. 恢复 dl 下载缓存
+      - name: Restore Download Cache
+        uses: actions/cache/restore@v4
+        with:
+          path: dl
+          key: lede-dl-${{ runner.os }}-${{ github.ref_name }}-${{ github.run_id }}
+          restore-keys: |
+            lede-dl-${{ runner.os }}-${{ github.ref_name }}-
+            lede-dl-${{ runner.os }}-
+
+      # 7. 生成配置并启用 ccache
       - name: Generate Configuration
         run: |
           make defconfig
@@ -82,37 +94,18 @@ jobs:
           make defconfig
           grep -E '^(CONFIG_TARGET|CONFIG_CCACHE)' .config || true
 
-      # 7. 恢复缓存
-      - name: Restore ccache
-        id: ccache-restore
-        uses: actions/cache/restore@v4
-        with:
-          path: .ccache
-          key: ccache-${{ runner.os }}-${{ github.ref_name }}-${{ hashFiles('feeds.conf.default') }}
-          restore-keys: |
-            ccache-${{ runner.os }}-${{ github.ref_name }}-
-            ccache-${{ runner.os }}-
-
-      - name: Restore Download Cache
-        id: dl-cache
-        uses: actions/cache/restore@v4
-        with:
-          path: dl
-          key: lede-dl-${{ runner.os }}-${{ github.ref_name }}-${{ hashFiles('feeds.conf.default') }}
-          restore-keys: |
-            lede-dl-${{ runner.os }}-${{ github.ref_name }}-
-            lede-dl-${{ runner.os }}-
-
-      # 8. 下载软件包源码
+      # 8. 下载软件包源码 (去掉 -j8 防止部分源卡死)
       - name: Download Packages
         run: |
           mkdir -p dl
-          make download -j8
+          make download -j4
           du -sh dl
           df -h
 
-      # 9. 编译固件（全线程满速，失败即停并精准提取报错）
+      # 9. 编译固件
       - name: Compile Firmware
+        env:
+          CCACHE_DIR: ${{ github.workspace }}/.ccache
         run: |
           echo "=================================================="
           echo "📊 [编译前 ccache 统计]"
@@ -122,10 +115,7 @@ jobs:
           df -h
           echo "🚀 [编译开始] 正在使用全部 $(nproc) 个线程进行编译..."
           
-          # 记录开始时间
           start_time=$(date +%s)
-
-          # 使用 tee 同步记录日志，PIPESTATUS 捕获 make 的真实状态码，避免管道吞掉报错
           make -j$(nproc) 2>&1 | tee build.log
           BUILD_STATUS=${PIPESTATUS[0]}
 
@@ -133,31 +123,28 @@ jobs:
             echo "=================================================="
             echo "❌ [编译失败] 已直接停止，以下是报错位置及内容："
             echo "=================================================="
-            # 自动提取最后出现 error 或 Error 的行及其上下文，精确定位报错
             grep -i -B 3 -A 5 "error" build.log | tail -n 50 || echo "未能自动提取报错关键字，请查看上方日志。"
             echo "=================================================="
             exit 1
           fi
 
-          # 记录结束时间并计算耗时
           end_time=$(date +%s)
           duration=$((end_time - start_time))
 
           echo "=================================================="
           echo "📊 [编译后 ccache 战果报告]"
-          echo "解释：Hits（命中）数字越大，说明复用的缓存越多，编译越快！"
           ccache -s
           echo "--------------------------------------------------"
           echo "⏱️ [耗时统计] 本次编译总耗时：${duration} 秒"
           echo "=================================================="
 
-      # 10. 保存 ccache（建议后台开启读写权限）
+      # 10. 保存 ccache (修正了 Key 的生成逻辑，确保每次编译后成功覆盖保存)
       - name: Save ccache
         uses: actions/cache/save@v4
         if: always()
         with:
           path: .ccache
-          key: ${{ steps.ccache-restore.outputs.cache-primary-key }}
+          key: ccache-${{ runner.os }}-${{ github.ref_name }}-${{ github.run_id }}
 
       # 11. 清理编译目录
       - name: Cleanup Build Directory
@@ -183,7 +170,7 @@ jobs:
           du -sh ./bin/targets/* 2>/dev/null || true
           echo "================================================"
 
-      # 13. 上传产物（覆盖旧版，仅保留最新）
+      # 13. 上传产物
       - name: Upload Buildinfo
         if: success()
         uses: actions/upload-artifact@v4
